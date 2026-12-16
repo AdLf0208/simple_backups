@@ -31,12 +31,13 @@ use crate::runtime::{
     ADOPTION_FILE, Adoption, Archive, BACKUP_LOG_ENTRY, BackupKind, CHAIN_FILE, ChainState,
     GAME_LOG_RELATIVE, MANIFEST_ENTRY, NO_PLAYER_FILE, PAUSE_FILE, SCHEDULE_FILE, Settings,
     backup_file_name, backup_log_entry, cap_removals, chain_manifest, changed_threshold,
-    choose_kind, copy_is_stale, due_by_millis, due_by_ticks, empty_period_interval, entry_changed,
-    entry_name, format_adoptions, format_chain, format_no_player_count, format_paused,
-    format_schedule_ticks, format_size, format_size_setting, full_timer_due, game_log_path,
-    is_adopted, manifest_identifies, merge_order, parse, parse_adoptions, parse_archive,
-    parse_chain, parse_no_player_count, parse_paused, parse_schedule_ticks, prune,
-    schedule_progress, scheduled_backup_permitted, sha256_hex, should_skip, to_toml,
+    choose_kind, compression_effort, copy_is_stale, due_by_millis, due_by_ticks,
+    empty_period_interval, entry_changed, entry_name, format_adoptions, format_chain,
+    format_no_player_count, format_paused, format_schedule_ticks, format_size, format_size_setting,
+    full_timer_due, game_log_path, is_adopted, manifest_identifies, merge_order, parse,
+    parse_adoptions, parse_archive, parse_chain, parse_no_player_count, parse_paused,
+    parse_schedule_ticks, prune, schedule_progress, scheduled_backup_permitted, sha256_hex,
+    should_skip, to_toml,
 };
 use crate::zip::{ZipWriter, entry_names, read_entry, read_entry_all};
 
@@ -771,6 +772,9 @@ fn run_backup(
         );
         zip.add_bytes(MANIFEST_ENTRY, marker.as_bytes())
             .map_err(|error| error.to_string())?;
+        // The manifest stays stored so a reader can identify an archive without a decoder;
+        // the world files take the configured compression effort (upstream's zip level).
+        zip.set_compression(compression_effort(cfg.compression_level));
         for (entry_name, path) in entries {
             match zip.add_file(&entry_name, &path) {
                 Ok(()) => {}
@@ -778,6 +782,7 @@ fn run_backup(
                 Err(error) => return Err(error.to_string()),
             }
         }
+        zip.set_compression(None);
         // Upstream reopens the finished archive and appends `backup.log` from
         // `logs/latest.log` (BackupThread.java:469-498). We add the entry while the
         // writer is still open — the same bytes, one pass, after the world walk.
@@ -1386,6 +1391,7 @@ fn merge_chains() -> Result<String, String> {
         let mut zip = ZipWriter::new(BufWriter::new(file));
         zip.add_bytes(MANIFEST_ENTRY, marker.as_bytes())
             .map_err(|error| error.to_string())?;
+        zip.set_compression(compression_effort(cfg.compression_level));
         for (entry_name, bytes) in &merged {
             zip.add_bytes(entry_name, bytes)
                 .map_err(|error| error.to_string())?;

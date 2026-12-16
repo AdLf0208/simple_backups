@@ -8,7 +8,7 @@
 set -uo pipefail
 CLONE=/home/adlf/Desktop/all_the_mods_10_rust_rewrite
 cd "$CLONE"
-eval "$(ports/tools/launcher-game.sh env simplebackups)"
+# REMOVED launcher-game local path (GH-only 2026-12-15): hosted workflow sets env/builds — see gh-slice.sh
 export GAME CTL CONTROL_GAME RES HORIZON_RES E2E_TMP
 E=$CLONE/ports/_shared/evidence/simplebackups-e2e
 P=ports/simplebackups/tools/e2e.sh

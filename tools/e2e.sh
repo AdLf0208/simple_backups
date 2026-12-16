@@ -78,6 +78,11 @@
 # owner (players=1), so a genuinely playerless interval is not producible: the status field
 # `timers=<configured>` is asserted from the NEWEST chat line, while both empty_period_interval
 # branches (0 -> main, explicit timer) are proved red-first by unit tests and reported as unit-only.
+#
+# Scenario O: archive compression. `compression_level = 1` must write the world files as
+# deflated entries: a 1 MiB zero payload comes back byte-identical and packed to a fraction of
+# its size. `compression_level = 0` is the counterfactual (a stored entry, the same bytes).
+# SELFTEST=compress asserts the deflated-entry rule can fail and always exits non-zero.
 # SELFTEST=noplayertimer inverts that one parsed value and exits non-zero.
 #
 # Scenario J2 (differential): a FRESH scratch world has no state file, so its interval starts at
@@ -99,7 +104,7 @@
 #
 # CONTROL_GAME=<unmodded horizon-client> adds the control leg: the same world
 # folder, 100 ticks, and no `<world>/backups` is created. The shared unmodded
-# game at ports/_shared/bin/horizon-1d63e0a5/horizon-client is such a game.
+# game at ports/_shared/bin/horizon-11cd443/horizon-client is such a game.
 #
 # CONFIG_DIR names the folder the game reads `simplebackups.toml` from. The game
 # takes the instance's `config/`; for a launcher instance that is
@@ -107,9 +112,9 @@
 set -euo pipefail
 trap 'status=$?; echo "EXIT:$status"' EXIT
 
-CLONE=/home/adlf/Desktop/all_the_mods_10_rust_rewrite
-PORT=$CLONE/ports/simplebackups
-SHARED=$CLONE/ports/_shared/bin/horizon-1d63e0a5
+CLONE=${CLONE:-$PWD}
+PORT=${PORT:-$CLONE}
+SHARED=$CLONE/ports/_shared/bin/horizon-11cd443
 CTL=${CTL:-$SHARED/horizon-ctl}
 GAME=${GAME:-$PORT/target/horizon-cargo/fast/horizon-client}
 CONTROL_GAME=${CONTROL_GAME:-}
@@ -229,15 +234,15 @@ launch() { # sock scratch game world
         --resources "$RES"
 }
 
-write_config() { # config-dir enabled retry_on_save [max_disk_size] [keep] [save_before_backup]
-    local dir=$1 enabled=$2 retry=$3 cap=${4:-"25 GB"} keep=${5:-1} save=${6:-true}
+write_config() { # config-dir enabled retry_on_save [max_disk_size] [keep] [save_before_backup] [compression]
+    local dir=$1 enabled=$2 retry=$3 cap=${4:-"25 GB"} keep=${5:-1} save=${6:-true} compression=${7:-1}
     mkdir -p "$dir"
     cat > "$dir/simplebackups.toml" <<EOF
 enabled = $enabled
 interval_minutes = 0
 interval_ticks = 40
 keep = $keep
-compression_level = 1
+compression_level = $compression
 save_before_backup = $save
 retry_on_save = $retry
 broadcast = false
@@ -436,6 +441,85 @@ run_no_player_timer_scenario() { # world sock mode
     rm -rf "$scratch"
 }
 
+# Scenario O: the archive is deflated at compression_level > 0 (upstream hands the
+# level to ZipOutputStream). A 1 MiB zero payload must come back byte-identical from a
+# deflated entry whose packed size is a fraction of its size; compression_level = 0 is
+# the counterfactual (a stored entry, the same bytes). SELFTEST=compress asserts the
+# positive rule can fail and always exits non-zero.
+run_compression_scenario() { # world sock mode
+    local world=$1 sock=$2 mode=${3:-on}
+    local scratch
+    scratch=$(mktemp -d "${E2E_TMP:-/tmp/opencode}/simplebackups-compress.XXXXXX")
+    write_config "${CONFIG_DIR:-$scratch/config}" false true "25 GB" 3 true 1
+    launch "$sock" "$scratch" "$GAME" "$world"
+    local ctl
+    ctl() { "$CTL" --socket "$sock" "$@"; }
+    ctl wait-ready 120
+    ctl wait 10
+    local world_dir="$scratch/saves/$world" backups="$scratch/saves/$world/backups"
+    # 1 MiB of zeros: deflate can name it with a handful of matches.
+    dd if=/dev/zero of="$world_dir/compress-payload.bin" bs=1M count=1 status=none
+    ctl chat "/simplebackups backup"
+    wait_for_zip "$backups" 1 || fail "the manual backup did not appear (compression scene)"
+    local archive verdict
+    archive=$(first_zip "$backups")
+    check_zip "$archive" "$world"
+    verdict=$(python3 - "$archive" "$world" <<'PY'
+import sys, zipfile
+path, world = sys.argv[1:]
+with zipfile.ZipFile(path) as archive:
+    info = archive.getinfo(f"{world}/compress-payload.bin")
+    data = archive.read(info)
+    assert data == b"\0" * (1024 * 1024), "the payload reads back byte-identical"
+    print(f"payload entry: method={info.compress_type} stored={info.file_size} packed={info.compress_size}")
+    if info.compress_type == zipfile.ZIP_DEFLATED and info.compress_size < info.file_size // 8:
+        print("deflated")
+    else:
+        print("stored")
+PY
+)
+    echo "$verdict"
+    local kind=${verdict##*$'\n'}
+    if [ "$mode" = selftest ]; then
+        if [ "$kind" = deflated ]; then
+            fail "COMPRESS SELFTEST: the payload entry was deflated ($verdict) — the deflated-entry assertion is alive"
+        fi
+        fail "COMPRESS SELFTEST inconclusive: the payload entry was $kind"
+    fi
+    [ "$kind" = deflated ] || fail "the payload entry was $kind, not a deflated fraction: $verdict"
+    echo "the deflated payload entry is a fraction of its size and reads back byte-identical"
+    ctl quit >/dev/null 2>&1 || true
+    sleep 1
+    rm -rf "$scratch"
+
+    # Counterfactual: level 0 writes the same payload stored, so the archive is bigger.
+    scratch=$(mktemp -d "${E2E_TMP:-/tmp/opencode}/simplebackups-compress-off.XXXXXX")
+    write_config "${CONFIG_DIR:-$scratch/config}" false true "25 GB" 3 true 0
+    launch "$sock" "$scratch" "$GAME" "$world"
+    ctl() { "$CTL" --socket "$sock" "$@"; }
+    ctl wait-ready 120
+    ctl wait 10
+    world_dir="$scratch/saves/$world"; backups="$scratch/saves/$world/backups"
+    dd if=/dev/zero of="$world_dir/compress-payload.bin" bs=1M count=1 status=none
+    ctl chat "/simplebackups backup"
+    wait_for_zip "$backups" 1 || fail "the manual backup did not appear (compression off)"
+    archive=$(first_zip "$backups")
+    check_zip "$archive" "$world"
+    python3 - "$archive" "$world" <<'PY'
+import sys, zipfile
+path, world = sys.argv[1:]
+with zipfile.ZipFile(path) as archive:
+    info = archive.getinfo(f"{world}/compress-payload.bin")
+    assert info.compress_type == zipfile.ZIP_STORED, info.compress_type
+    assert info.compress_size == info.file_size, (info.compress_size, info.file_size)
+    print(f"counterfactual entry: method={info.compress_type} bytes={info.compress_size}")
+PY
+    echo "counterfactual: compression_level=0 writes the payload stored"
+    ctl quit >/dev/null 2>&1 || true
+    sleep 1
+    rm -rf "$scratch"
+}
+
 run_no_player_scenario() { # world sock mode
     local world=$1 sock=$2 mode=$3
     local scratch
@@ -577,7 +661,9 @@ run_overlap_scenario() {
     local retry=$1 world=$2 sock=$3
     local scratch
     scratch=$(mktemp -d "${E2E_TMP:-/tmp/opencode}/simplebackups-home.XXXXXX")
-    write_config "${CONFIG_DIR:-$scratch/config}" false "$retry"
+    # Stored (compression 0): this scene is about the save overlap, and its timing budget is
+    # sized for a stored copy of the 1 GiB payload.
+    write_config "${CONFIG_DIR:-$scratch/config}" false "$retry" "25 GB" 1 true 0
     launch "$sock" "$scratch" "$GAME" "$world"
     local ctl
     ctl() { "$CTL" --socket "$sock" "$@"; }
@@ -751,7 +837,8 @@ run_stale_retention_scenario() {
     local world=$1 sock=$2
     local scratch
     scratch=$(mktemp -d "${E2E_TMP:-/tmp/opencode}/simplebackups-home.XXXXXX")
-    write_config "${CONFIG_DIR:-$scratch/config}" false false "1 B" 1 false
+    # Stored (compression 0): the 256 MiB copy must stay slow enough for a save to land in it.
+    write_config "${CONFIG_DIR:-$scratch/config}" false false "1 B" 1 false 0
     launch "$sock" "$scratch" "$GAME" "$world"
     local ctl
     ctl() { "$CTL" --socket "$sock" "$@"; }
@@ -1062,6 +1149,24 @@ run_pause_scenario() {
     grep -q 'paused = true' "$world_dir/simplebackups-paused.txt" \
         || fail "the persisted pause flag has the wrong value"
 
+    # A copy the schedule started just before the pause landed still finishes: the pause gate
+    # stops new starts, not an in-flight copy (upstream consults `paused` in shouldRunBackup at
+    # the start decision only). The hosted runner advances hundreds of ticks between the first
+    # zip and the pause command, so settle that copy first and re-baseline; otherwise it
+    # publishes inside the paused window and reads as a scheduled backup (hosted run
+    # 49810398015: the pause status said in_flight=true).
+    local settle settle_line=""
+    for settle in $(seq 1 40); do
+        ctl chat "/simplebackups status"
+        ctl wait 5 >/dev/null
+        settle_line=$(ctl messages 20 | jq -r '.chat[]' | grep -m1 'in_flight=' || true)
+        case "$settle_line" in *in_flight=false*) break ;; esac
+    done
+    grep -q 'in_flight=false' <<<"$settle_line" \
+        || fail "an in-flight copy never settled after the pause: $settle_line"
+    before=$(first_zip "$backups")
+    echo "paused baseline after the in-flight copy settled: $before"
+
     # 150 ticks at a 40-tick interval would make ~3 backups; paused, none may appear.
     ctl wait 150
     local during
@@ -1258,13 +1363,24 @@ run_fresh_schedule_scenario() {
     # With no state file the interval starts at world open, so the first backup is a full 40 ticks
     # from launch (scenario J's seeded counter made one come 10 ticks sooner). Size the empty
     # window from the value the fresh world actually reports: launch itself advances the counter.
+    # The counter is re-read right before the window because the headless harness can advance
+    # hundreds of ticks during one ctl round trip (hosted 0.2.12: ticks=14 at the status read,
+    # 903 when the window's wait returned) — and the window is only asserted when the wait's own
+    # reply proves the whole window stayed below the interval.
     local backups="$scratch/saves/$world/backups"
+    ticks_fresh=$(ctl wait 1 | sed -n 's/.*"ticks":\([0-9]*\).*/\1/p')
+    [ -n "$ticks_fresh" ] || fail "the fresh world's wait reply carried no ticks="
     local empty=$((40 - ticks_fresh - 3))
     if [ "$empty" -ge 3 ]; then
-        ctl wait "$empty"
-        [ "$(count_zips "$backups")" -eq 0 ] \
-            || fail "a fresh world made a backup before the full interval (ticks=$ticks_fresh)"
-        echo "fresh world: no zip across $empty ticks (ticks=$ticks_fresh at read)"
+        local after
+        after=$(ctl wait "$empty" | sed -n 's/.*"ticks":\([0-9]*\).*/\1/p')
+        if [ -n "$after" ] && [ "$after" -lt 40 ]; then
+            [ "$(count_zips "$backups")" -eq 0 ] \
+                || fail "a fresh world made a backup before the full interval (ticks=$ticks_fresh at read, $after after the window)"
+            echo "fresh world: no zip across $empty ticks (ticks=$ticks_fresh at read, $after after)"
+        else
+            echo "fresh world: the counter crossed the interval inside the window (ticks=$ticks_fresh at read, ${after:-?} after); the empty-window assertion is not measurable on this runner"
+        fi
     fi
     wait_for_zip "$backups" 1 || fail "a fresh world did not make a backup after the interval"
     echo "fresh-world differential: no state file, ticks=$ticks_fresh at read, one zip after the full interval"
@@ -1487,6 +1603,11 @@ if [ "${SELFTEST:-0}" = "noplayertimer" ]; then
     run_no_player_timer_scenario SimpleBackupsNoPlayerTimerSelf "${E2E_TMP:-/tmp/opencode}/simplebackups-noplayertimer-self.sock" selftest
     fail "NOPLAYERTIMER SELFTEST inconclusive: the no-player-timer scene returned without its assertion"
 fi
+if [ "${SELFTEST:-0}" = "compress" ]; then
+    echo "== scenario O selftest: invert the deflated-entry assertion =="
+    run_compression_scenario SimpleBackupsCompressSelf "${E2E_TMP:-/tmp/opencode}/simplebackups-compress-self.sock" selftest
+    fail "COMPRESS SELFTEST inconclusive: the compression scene returned without its assertion"
+fi
 if [ "${SELFTEST:-0}" = "adopt-digest" ]; then
     echo "== scenario G selftest: invert the replaced-archive survival assertion =="
     run_adoption_scenario SimpleBackupsAdoptDigestSelf "${E2E_TMP:-/tmp/opencode}/simplebackups-adopt-digest-self.sock"
@@ -1583,6 +1704,8 @@ echo "== scenario M counterfactual: capture_latest_log=false packs no backup.log
 run_game_log_scenario SimpleBackupsGameLogOff "${E2E_TMP:-/tmp/opencode}/simplebackups-gamelog-off.sock" off
 echo "== scenario N: the parsed newest status line reports the configured no_player_backup_timer =="
 run_no_player_timer_scenario SimpleBackupsNoPlayerTimer "${E2E_TMP:-/tmp/opencode}/simplebackups-noplayertimer.sock" on
+echo "== scenario O: the archive is deflated at compression_level=1 =="
+run_compression_scenario SimpleBackupsCompress "${E2E_TMP:-/tmp/opencode}/simplebackups-compress.sock" on
 # The control is opt-in (CONTROL=1 with CONTROL_GAME): the campaign's control leg is the same
 # e2e run with `GAME=$CONTROL_GAME`, and launching a second game here raced the first one's
 # socket and scratch.
@@ -1590,4 +1713,4 @@ if [ "${CONTROL:-0}" = 1 ]; then
     echo "== control: the unmodded game creates no backup =="
     run_control_scenario SimpleBackupsControl /tmp/opencode/simplebackups-e.sock
 fi
-echo "PASS: scheduled zip valid, keep=1 pruned, disabled schedule silent, manual works while disabled; a 1 B disk cap removes the oldest archive while a 1 TB cap keeps both (the counterfactual); a hand-made ZIP named like a backup survives retention while the older mod archive is removed (scenario E); a stale copy skips both retention passes and leaves the clean restore point over the cap (scenario F); a manual export with the world's own shape survives until an operator adopts it and is pruned after (scenario G); a backup allocated in a second that already has generations becomes the highest suffix and survives keep and the cap (scenario H, H2); pause suppresses only the schedule and persists beside the world, a manual backup still works while paused, and unpause resumes with exactly one new zip named by list (scenario I); the tick counter resumes from the persisted state beside the world across quit and relaunch, while a fresh world with no state file waits the full interval (scenarios J, J2); an incremental chain's child names its full base and carries only the changed file, status reports chain=2 and list names both, merge folds the chain into one standalone archive, and a fresh world's first backup is full with chain=1 (scenario K); the empty-server policy's online branch still schedules with players online while status reports the observed player count and the persisted empty-period counter (scenarios L, L2); a concrete line from the scratch latest.log is captured as a flat backup.log entry and capture_latest_log=false packs no such entry (scenario M); the parsed newest status line reports timers=<configured no_player_backup_timer> (scenario N)"
+echo "PASS: scheduled zip valid, keep=1 pruned, disabled schedule silent, manual works while disabled; a 1 B disk cap removes the oldest archive while a 1 TB cap keeps both (the counterfactual); a hand-made ZIP named like a backup survives retention while the older mod archive is removed (scenario E); a stale copy skips both retention passes and leaves the clean restore point over the cap (scenario F); a manual export with the world's own shape survives until an operator adopts it and is pruned after (scenario G); a backup allocated in a second that already has generations becomes the highest suffix and survives keep and the cap (scenario H, H2); pause suppresses only the schedule and persists beside the world, a manual backup still works while paused, and unpause resumes with exactly one new zip named by list (scenario I); the tick counter resumes from the persisted state beside the world across quit and relaunch, while a fresh world with no state file waits the full interval (scenarios J, J2); an incremental chain's child names its full base and carries only the changed file, status reports chain=2 and list names both, merge folds the chain into one standalone archive, and a fresh world's first backup is full with chain=1 (scenario K); the empty-server policy's online branch still schedules with players online while status reports the observed player count and the persisted empty-period counter (scenarios L, L2); a concrete line from the scratch latest.log is captured as a flat backup.log entry and capture_latest_log=false packs no such entry (scenario M); the parsed newest status line reports timers=<configured no_player_backup_timer> (scenario N); a backup at compression_level=1 packs the 1 MiB payload into a fraction of its size and reads it back byte-identical while compression_level=0 stores it (scenario O)"

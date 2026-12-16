@@ -1,4 +1,4 @@
-//! A minimal ZIP archive writer: stored entries, std only.
+//! A minimal ZIP archive writer: stored or deflated entries, std only.
 //!
 //! The retired `.hnmod` bundle used the `zip` crate. An SDK mod may not add a registry
 //! dependency (it would have to be pinned with `horizon-launcher native-lock`, which the
@@ -6,9 +6,12 @@
 //! but `std`: local file headers, a central directory, the end-of-central-directory record,
 //! and ZIP64 records when a file or the archive passes 4 GiB or 65535 entries.
 //!
-//! Entries are **stored** (method 0, no compression): deflate needs a compressor, and a stored
-//! entry is what every ZIP reader accepts. The behaviour difference from 0.1.0 — a backup is the
-//! size of the world instead of deflated — is recorded in `notes.md`.
+//! Entries are **deflated** (method 8) at the configured compression effort, or **stored**
+//! (method 0) at level 0 and for the small in-memory entries the port keeps readable without
+//! a decoder (its manifest). The deflate here is the port's own: fixed-Huffman LZ77 over a
+//! 32 KiB window, one block per input chunk, with a stored block whenever the fixed
+//! encoding would be larger - so incompressible data never grows and every reader accepts
+//! the archive. A minimal inflater reads the port's own entries back.
 
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -30,6 +33,8 @@ const ZIP64_EXTRA: u16 = 0x0001;
 const FLAG_UTF8: u16 = 0x0800;
 /// Stored: no compression.
 const METHOD_STORED: u16 = 0;
+/// Deflated: the fixed-Huffman LZ77 stream [`Deflater`] writes.
+const METHOD_DEFLATED: u16 = 8;
 /// The entry's CRC and sizes follow the data instead of the local header (bit 3), which is
 /// what makes a one-pass copy of a file that is still being written sound.
 const FLAG_DATA_DESCRIPTOR: u16 = 0x0008;
@@ -46,7 +51,11 @@ const MAX_16: u16 = 0xFFFF;
 struct Entry {
     name: String,
     crc: u32,
+    /// Uncompressed length.
     bytes: u64,
+    /// Bytes actually written for the entry.
+    compressed: u64,
+    method: u16,
     offset: u64,
 }
 
@@ -55,6 +64,8 @@ pub struct ZipWriter<W: Write + Seek> {
     out: W,
     entries: Vec<Entry>,
     offset: u64,
+    /// The LZ search depth for entries added now; `None` writes stored entries.
+    effort: Option<u32>,
     /// Write ZIP64 records regardless of size, so the path a >4 GiB world takes is testable.
     force_zip64: bool,
 }
@@ -66,8 +77,15 @@ impl<W: Write + Seek> ZipWriter<W> {
             out,
             entries: Vec::new(),
             offset: 0,
+            effort: None,
             force_zip64: false,
         }
+    }
+
+    /// Set the LZ search depth for the entries added after this call: `Some(depth)` writes
+    /// deflated entries, `None` writes stored ones. The default is stored.
+    pub fn set_compression(&mut self, effort: Option<u32>) {
+        self.effort = effort;
     }
 
     /// Ask for ZIP64 records even when every field would fit in 32 bits (tests only).
@@ -76,7 +94,7 @@ impl<W: Write + Seek> ZipWriter<W> {
         self.force_zip64 = true;
     }
 
-    /// Add the file at `path` as the stored entry `name`.
+    /// Add the file at `path` as the entry `name`, deflated at the current effort or stored.
     ///
     /// The file is copied in **one** pass and its CRC and sizes travel in a data descriptor
     /// after it (flag bit 3), so a file that changes between a checksum pass and a copy pass
@@ -88,25 +106,64 @@ impl<W: Write + Seek> ZipWriter<W> {
     ///
     /// The file could not be read, or the writer failed.
     pub fn add_file(&mut self, name: &str, path: &Path) -> io::Result<()> {
-        let local_offset = self.begin_entry(name)?;
-        let (crc, bytes) = self.copy_computing(path)?;
-        self.end_entry(name, local_offset, crc, bytes)
+        match self.effort {
+            None => {
+                let local_offset = self.begin_entry(name, METHOD_STORED)?;
+                let (crc, bytes) = self.copy_computing(path)?;
+                self.end_entry(name, local_offset, crc, bytes, bytes, METHOD_STORED)
+            }
+            Some(effort) => {
+                let local_offset = self.begin_entry(name, METHOD_DEFLATED)?;
+                let (crc, bytes, compressed) = self.copy_deflating(path, effort)?;
+                self.end_entry(name, local_offset, crc, bytes, compressed, METHOD_DEFLATED)
+            }
+        }
     }
 
-    /// Add a byte slice as the stored entry `name` (the port's manifest uses this).
+    /// Add a byte slice as the entry `name`, deflated at the current effort or stored.
     ///
     /// # Errors
     ///
     /// The entry name is too long, or the writer failed.
     pub fn add_bytes(&mut self, name: &str, bytes: &[u8]) -> io::Result<()> {
         let crc = crc_update(0xFFFF_FFFF, bytes) ^ 0xFFFF_FFFF;
-        let local_offset = self.begin_entry(name)?;
-        self.write(bytes)?;
-        self.end_entry(name, local_offset, crc, bytes.len() as u64)
+        match self.effort {
+            None => {
+                let local_offset = self.begin_entry(name, METHOD_STORED)?;
+                self.write(bytes)?;
+                self.end_entry(
+                    name,
+                    local_offset,
+                    crc,
+                    bytes.len() as u64,
+                    bytes.len() as u64,
+                    METHOD_STORED,
+                )
+            }
+            Some(effort) => {
+                let local_offset = self.begin_entry(name, METHOD_DEFLATED)?;
+                let mut deflater = Deflater::new(effort);
+                let mut encoded = Vec::new();
+                for chunk in bytes.chunks(DEFLATE_CHUNK) {
+                    deflater.push(chunk, &mut encoded);
+                }
+                deflater.finish(&mut encoded);
+                let compressed = encoded.len() as u64;
+                self.write(&encoded)?;
+                self.end_entry(
+                    name,
+                    local_offset,
+                    crc,
+                    bytes.len() as u64,
+                    compressed,
+                    METHOD_DEFLATED,
+                )
+            }
+        }
     }
 
     /// Write the local header for `name` and return its offset.
-    fn begin_entry(&mut self, name: &str) -> io::Result<u64> {
+    fn begin_entry(&mut self, name: &str, method: u16) -> io::Result<u64> {
         let name_len = u16::try_from(name.len()).map_err(|_| {
             io::Error::new(io::ErrorKind::InvalidInput, "the entry name is too long")
         })?;
@@ -116,7 +173,7 @@ impl<W: Write + Seek> ZipWriter<W> {
         put_u32(&mut header, LOCAL_HEADER);
         put_u16(&mut header, if force { 45 } else { 20 });
         put_u16(&mut header, FLAG_UTF8 | FLAG_DATA_DESCRIPTOR);
-        put_u16(&mut header, METHOD_STORED);
+        put_u16(&mut header, method);
         put_u16(&mut header, 0);
         put_u16(&mut header, DOS_DATE_1980);
         put_u32(&mut header, 0);
@@ -131,16 +188,24 @@ impl<W: Write + Seek> ZipWriter<W> {
     }
 
     /// Write the data descriptor for the entry that started at `local_offset`.
-    fn end_entry(&mut self, name: &str, local_offset: u64, crc: u32, bytes: u64) -> io::Result<()> {
-        let zip64 = self.force_zip64 || bytes >= MAX_32;
+    fn end_entry(
+        &mut self,
+        name: &str,
+        local_offset: u64,
+        crc: u32,
+        bytes: u64,
+        compressed: u64,
+        method: u16,
+    ) -> io::Result<()> {
+        let zip64 = self.force_zip64 || bytes >= MAX_32 || compressed >= MAX_32;
         let mut descriptor = Vec::with_capacity(24);
         put_u32(&mut descriptor, DATA_DESCRIPTOR);
         put_u32(&mut descriptor, crc);
         if zip64 {
-            put_u64(&mut descriptor, bytes);
+            put_u64(&mut descriptor, compressed);
             put_u64(&mut descriptor, bytes);
         } else {
-            put_u32(&mut descriptor, bytes as u32);
+            put_u32(&mut descriptor, compressed as u32);
             put_u32(&mut descriptor, bytes as u32);
         }
         self.write(&descriptor)?;
@@ -148,6 +213,8 @@ impl<W: Write + Seek> ZipWriter<W> {
             name: name.to_owned(),
             crc,
             bytes,
+            compressed,
+            method,
             offset: local_offset,
         });
         Ok(())
@@ -164,23 +231,31 @@ impl<W: Write + Seek> ZipWriter<W> {
             let entry = &self.entries[index];
             let name = entry.name.clone();
             let name_len = name.len() as u16;
-            let zip64 = self.force_zip64 || entry.bytes >= MAX_32 || entry.offset >= MAX_32;
+            let zip64 = self.force_zip64
+                || entry.bytes >= MAX_32
+                || entry.compressed >= MAX_32
+                || entry.offset >= MAX_32;
             let mut record = Vec::with_capacity(46 + name.len() + 28);
             put_u32(&mut record, CENTRAL_HEADER);
             put_u16(&mut record, 20);
             put_u16(&mut record, if zip64 { 45 } else { 20 });
             put_u16(&mut record, FLAG_UTF8);
-            put_u16(&mut record, METHOD_STORED);
+            put_u16(&mut record, entry.method);
             put_u16(&mut record, 0);
             put_u16(&mut record, DOS_DATE_1980);
             put_u32(&mut record, entry.crc);
-            let sizes = if zip64 {
+            let compressed = if zip64 {
+                MAX_32 as u32
+            } else {
+                entry.compressed as u32
+            };
+            let uncompressed = if zip64 {
                 MAX_32 as u32
             } else {
                 entry.bytes as u32
             };
-            put_u32(&mut record, sizes);
-            put_u32(&mut record, sizes);
+            put_u32(&mut record, compressed);
+            put_u32(&mut record, uncompressed);
             put_u16(&mut record, name_len);
             put_u16(&mut record, if zip64 { 28 } else { 0 });
             put_u16(&mut record, 0);
@@ -200,7 +275,7 @@ impl<W: Write + Seek> ZipWriter<W> {
                 put_u16(&mut record, ZIP64_EXTRA);
                 put_u16(&mut record, 24);
                 put_u64(&mut record, entry.bytes);
-                put_u64(&mut record, entry.bytes);
+                put_u64(&mut record, entry.compressed);
                 put_u64(&mut record, entry.offset);
             }
             self.write(&record)?;
@@ -289,6 +364,447 @@ impl<W: Write + Seek> ZipWriter<W> {
         }
         Ok((crc ^ 0xFFFF_FFFF, bytes))
     }
+
+    /// Copy `path` through the deflater, returning its CRC-32, its uncompressed length and the
+    /// bytes written.
+    fn copy_deflating(&mut self, path: &Path, effort: u32) -> io::Result<(u32, u64, u64)> {
+        let mut source = File::open(path)?;
+        let mut deflater = Deflater::new(effort);
+        let mut buffer = [0u8; DEFLATE_CHUNK];
+        let mut crc = 0xFFFF_FFFFu32;
+        let mut bytes = 0u64;
+        let start = self.offset;
+        loop {
+            let read = source.read(&mut buffer)?;
+            if read == 0 {
+                break;
+            }
+            crc = crc_update(crc, &buffer[..read]);
+            bytes += read as u64;
+            let mut encoded = Vec::new();
+            deflater.push(&buffer[..read], &mut encoded);
+            self.write(&encoded)?;
+        }
+        let mut tail = Vec::new();
+        deflater.finish(&mut tail);
+        self.write(&tail)?;
+        Ok((crc ^ 0xFFFF_FFFF, bytes, self.offset - start))
+    }
+}
+
+/// The most input one deflate block carries (a stored block holds at most 65535 bytes).
+const DEFLATE_CHUNK: usize = 32 * 1024;
+/// The LZ77 window deflate may reference.
+const DEFLATE_WINDOW: usize = 32 * 1024;
+/// The longest match deflate encodes.
+const DEFLATE_MAX_MATCH: usize = 258;
+/// The shortest match worth encoding (a shorter one costs more than its literals).
+const DEFLATE_MIN_MATCH: usize = 3;
+/// Bits of the three-byte match hash.
+const HASH_BITS: u32 = 15;
+/// Slots in the match hash table.
+const HASH_SIZE: usize = 1 << HASH_BITS;
+
+/// The length codes 257..=285: their base length and extra-bit count.
+const LENGTH_BASE: [u16; 29] = [
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131,
+    163, 195, 227, 258,
+];
+const LENGTH_EXTRA: [u8; 29] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+];
+/// The distance codes 0..=29: their base distance and extra-bit count.
+const DISTANCE_BASE: [u16; 30] = [
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
+    2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+];
+const DISTANCE_EXTRA: [u8; 30] = [
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13,
+    13,
+];
+
+/// A deflate stream writer: fixed-Huffman LZ77 with a 32 KiB window, one block per chunk.
+///
+/// Every chunk becomes one block. A fixed-Huffman block is used when it is smaller than the
+/// chunk, and a stored block otherwise, so incompressible input never grows by more than the
+/// five bytes a stored block adds. Chunks stay independent blocks but share the window, so a
+/// match may cross a block boundary (which deflate allows: the window is the stream's history,
+/// not the block's).
+struct Deflater {
+    /// The last (at most) 32 KiB of input, the match history for the next chunk.
+    window: Vec<u8>,
+    /// Hash-chain search depth.
+    effort: u32,
+    /// The bit state carried across blocks: deflate blocks are bit-contiguous, so only a
+    /// stored block (and the end of the stream) may pad to a byte boundary.
+    bits: BitWriter,
+}
+
+impl Deflater {
+    fn new(effort: u32) -> Self {
+        Self {
+            window: Vec::new(),
+            effort: effort.max(1),
+            bits: BitWriter::default(),
+        }
+    }
+
+    /// Compress one chunk (at most [`DEFLATE_CHUNK`] bytes), appending the encoded block.
+    fn push(&mut self, chunk: &[u8], out: &mut Vec<u8>) {
+        let history = self.window.len();
+        let mut data = Vec::with_capacity(history + chunk.len());
+        data.extend_from_slice(&self.window);
+        data.extend_from_slice(chunk);
+
+        // Encode the fixed-Huffman block on a copy of the bit state first: it is kept when
+        // it is smaller than a stored block would be, and dropped otherwise.
+        let mut trial = self.bits;
+        let mut encoded = Vec::new();
+        trial.put(0, 1, &mut encoded); // BFINAL: the empty block at finish ends the stream
+        trial.put(1, 2, &mut encoded); // BTYPE: fixed Huffman
+        self.encode(&data, history, &mut trial, &mut encoded);
+        put_literal(&mut trial, 256, &mut encoded); // end of block
+        let fixed_len = encoded.len() + usize::from(trial.count > 0);
+
+        if fixed_len < chunk.len() + 5 {
+            out.extend_from_slice(&encoded);
+            self.bits = trial;
+        } else {
+            // Incompressible: a stored block carries the bytes with five bytes of overhead.
+            self.bits.put(0, 1, out);
+            self.bits.put(0, 2, out);
+            self.bits.flush(out); // a stored block starts on a byte boundary
+            let len = chunk.len() as u16;
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&(!len).to_le_bytes());
+            out.extend_from_slice(chunk);
+        }
+
+        let keep = data.len().min(DEFLATE_WINDOW);
+        self.window.clear();
+        self.window.extend_from_slice(&data[data.len() - keep..]);
+    }
+
+    /// End the stream with an empty final block.
+    fn finish(&mut self, out: &mut Vec<u8>) {
+        self.bits.put(1, 1, out); // BFINAL
+        self.bits.put(1, 2, out); // fixed Huffman
+        put_literal(&mut self.bits, 256, out); // end of block
+        self.bits.flush(out);
+        self.window.clear();
+    }
+
+    /// Encode `data[start..]` as LZ77 tokens, matching back into `data[..pos]`.
+    fn encode(&self, data: &[u8], start: usize, bits: &mut BitWriter, out: &mut Vec<u8>) {
+        let mut head = vec![usize::MAX; HASH_SIZE];
+        let mut prev = vec![usize::MAX; data.len()];
+        for pos in 0..start {
+            insert(data, pos, &mut head, &mut prev);
+        }
+        let mut pos = start;
+        while pos < data.len() {
+            let (length, distance) = self.longest_match(data, pos, &head, &prev);
+            if length >= DEFLATE_MIN_MATCH {
+                let (symbol, extra, value) = length_code(length);
+                put_literal(bits, symbol, out);
+                if extra > 0 {
+                    bits.put(u32::from(value), u32::from(extra), out);
+                }
+                let (code, extra, value) = distance_code(distance);
+                bits.put(u32::from(reverse_bits(u16::from(code), 5)), 5, out);
+                if extra > 0 {
+                    bits.put(u32::from(value), u32::from(extra), out);
+                }
+                for step in 0..length {
+                    insert(data, pos + step, &mut head, &mut prev);
+                }
+                pos += length;
+            } else {
+                put_literal(bits, u16::from(data[pos]), out);
+                insert(data, pos, &mut head, &mut prev);
+                pos += 1;
+            }
+        }
+    }
+
+    /// The longest match for `data[pos..]` among the hashed earlier positions, and its distance.
+    fn longest_match(
+        &self,
+        data: &[u8],
+        pos: usize,
+        head: &[usize],
+        prev: &[usize],
+    ) -> (usize, usize) {
+        if pos + DEFLATE_MIN_MATCH > data.len() {
+            return (0, 0);
+        }
+        let limit = (data.len() - pos).min(DEFLATE_MAX_MATCH);
+        let mut best = 0;
+        let mut best_distance = 0;
+        let mut candidate = head[hash(data, pos)];
+        let mut budget = self.effort;
+        while candidate != usize::MAX && budget > 0 {
+            budget -= 1;
+            let distance = pos - candidate;
+            if distance > DEFLATE_WINDOW {
+                break; // chains run oldest-last, so nothing further can fit the window
+            }
+            let mut length = 0;
+            while length < limit && data[candidate + length] == data[pos + length] {
+                length += 1;
+            }
+            if length > best {
+                best = length;
+                best_distance = distance;
+                if best == limit {
+                    break;
+                }
+            }
+            candidate = prev[candidate];
+        }
+        (best, best_distance)
+    }
+}
+
+/// Hash the three bytes at `pos`.
+fn hash(data: &[u8], pos: usize) -> usize {
+    let a = usize::from(data[pos]);
+    let b = usize::from(data[pos + 1]);
+    let c = usize::from(data[pos + 2]);
+    ((a << 10) ^ (b << 5) ^ c) & (HASH_SIZE - 1)
+}
+
+/// Put `pos` at the head of its hash chain.
+fn insert(data: &[u8], pos: usize, head: &mut [usize], prev: &mut [usize]) {
+    if pos + DEFLATE_MIN_MATCH > data.len() {
+        return;
+    }
+    let slot = hash(data, pos);
+    prev[pos] = head[slot];
+    head[slot] = pos;
+}
+
+/// The length symbol for a match: `(symbol, extra bits, extra value)`.
+fn length_code(length: usize) -> (u16, u8, u16) {
+    for index in (0..LENGTH_BASE.len()).rev() {
+        let base = usize::from(LENGTH_BASE[index]);
+        if length >= base {
+            return (
+                257 + index as u16,
+                LENGTH_EXTRA[index],
+                (length - base) as u16,
+            );
+        }
+    }
+    unreachable!("a match is at least {DEFLATE_MIN_MATCH} bytes")
+}
+
+/// The distance code for a match: `(code, extra bits, extra value)`.
+fn distance_code(distance: usize) -> (u8, u8, u16) {
+    for index in (0..DISTANCE_BASE.len()).rev() {
+        let base = usize::from(DISTANCE_BASE[index]);
+        if distance >= base {
+            return (index as u8, DISTANCE_EXTRA[index], (distance - base) as u16);
+        }
+    }
+    unreachable!("a distance is at least one byte")
+}
+
+/// The fixed-Huffman code for a literal/length symbol: `(code, bit length)`.
+fn fixed_code(symbol: u16) -> (u16, u8) {
+    match symbol {
+        0..=143 => (0x30 + symbol, 8),
+        144..=255 => (0x190 + (symbol - 144), 9),
+        256..=279 => (symbol - 256, 7),
+        280..=287 => (0xC0 + (symbol - 280), 8),
+        _ => unreachable!("a fixed-Huffman symbol above 287"),
+    }
+}
+
+/// Write a literal/length symbol in the fixed Huffman code.
+fn put_literal(bits: &mut BitWriter, symbol: u16, out: &mut Vec<u8>) {
+    let (code, length) = fixed_code(symbol);
+    bits.put(
+        u32::from(reverse_bits(code, length)),
+        u32::from(length),
+        out,
+    );
+}
+
+/// Reverse the low `length` bits of `code` (Huffman codes go out most significant bit first).
+fn reverse_bits(code: u16, length: u8) -> u16 {
+    let mut out = 0;
+    for index in 0..length {
+        out = (out << 1) | ((code >> index) & 1);
+    }
+    out
+}
+
+/// Packs bits least significant first, the order a deflate stream reads them.
+#[derive(Default, Clone, Copy)]
+struct BitWriter {
+    bits: u64,
+    count: u32,
+}
+
+impl BitWriter {
+    fn put(&mut self, value: u32, count: u32, out: &mut Vec<u8>) {
+        self.bits |= u64::from(value) << self.count;
+        self.count += count;
+        while self.count >= 8 {
+            out.push((self.bits & 0xFF) as u8);
+            self.bits >>= 8;
+            self.count -= 8;
+        }
+    }
+
+    fn flush(&mut self, out: &mut Vec<u8>) {
+        if self.count > 0 {
+            out.push((self.bits & 0xFF) as u8);
+            self.bits = 0;
+            self.count = 0;
+        }
+    }
+}
+
+/// Reads bits least significant first, as a deflate stream stores them.
+struct BitReader<'a> {
+    data: &'a [u8],
+    at: usize,
+    bits: u64,
+    count: u32,
+}
+
+impl BitReader<'_> {
+    fn get(&mut self, count: u32) -> io::Result<u32> {
+        while self.count < count {
+            let byte = *self
+                .data
+                .get(self.at)
+                .ok_or_else(|| invalid("the deflate stream ends early"))?;
+            self.at += 1;
+            self.bits |= u64::from(byte) << self.count;
+            self.count += 8;
+        }
+        let mask = if count >= 32 {
+            u64::from(u32::MAX)
+        } else {
+            (1u64 << count) - 1
+        };
+        let value = (self.bits & mask) as u32;
+        self.bits >>= count;
+        self.count -= count;
+        Ok(value)
+    }
+
+    /// Drop the partial byte, as a stored block needs.
+    fn align(&mut self) {
+        let drop = self.count % 8;
+        self.bits >>= drop;
+        self.count -= drop;
+    }
+}
+
+/// Inflate one stream this port wrote, checking its length against the directory record.
+fn inflate(input: &[u8], expected: u64) -> io::Result<Vec<u8>> {
+    let mut reader = BitReader {
+        data: input,
+        at: 0,
+        bits: 0,
+        count: 0,
+    };
+    let mut out = Vec::new();
+    loop {
+        let last = reader.get(1)? == 1;
+        match reader.get(2)? {
+            0 => stored_block(&mut reader, &mut out)?,
+            1 => fixed_block(&mut reader, &mut out)?,
+            2 => {
+                return Err(invalid(
+                    "a dynamic-Huffman deflate block is not written by this port",
+                ));
+            }
+            _ => return Err(invalid("a reserved deflate block type")),
+        }
+        if last {
+            break;
+        }
+    }
+    if out.len() as u64 != expected {
+        return Err(invalid(
+            "the deflate stream's length does not match its directory record",
+        ));
+    }
+    Ok(out)
+}
+
+/// Copy an uncompressed (stored) block.
+fn stored_block(reader: &mut BitReader, out: &mut Vec<u8>) -> io::Result<()> {
+    reader.align();
+    let len = reader.get(16)? as u16;
+    let nlen = reader.get(16)? as u16;
+    if len != !nlen {
+        return Err(invalid("a stored block's length check failed"));
+    }
+    for _ in 0..len {
+        out.push(reader.get(8)? as u8);
+    }
+    Ok(())
+}
+
+/// Decode one fixed-Huffman block.
+fn fixed_block(reader: &mut BitReader, out: &mut Vec<u8>) -> io::Result<()> {
+    loop {
+        let symbol = decode_fixed(reader)?;
+        match symbol {
+            0..=255 => out.push(symbol as u8),
+            256 => return Ok(()),
+            257..=285 => {
+                let index = usize::from(symbol - 257);
+                let length = usize::from(LENGTH_BASE[index])
+                    + reader.get(u32::from(LENGTH_EXTRA[index]))? as usize;
+                let code = reverse_bits(reader.get(5)? as u16, 5) as usize;
+                if code >= DISTANCE_BASE.len() {
+                    return Err(invalid("a deflate distance code out of range"));
+                }
+                let distance = usize::from(DISTANCE_BASE[code])
+                    + reader.get(u32::from(DISTANCE_EXTRA[code]))? as usize;
+                if distance > out.len() {
+                    return Err(invalid("a deflate match before the start of the output"));
+                }
+                for _ in 0..length {
+                    let byte = out[out.len() - distance];
+                    out.push(byte);
+                }
+            }
+            _ => return Err(invalid("a deflate length symbol that is never used")),
+        }
+    }
+}
+
+/// Decode one literal/length symbol from the fixed Huffman table.
+fn decode_fixed(reader: &mut BitReader) -> io::Result<u16> {
+    let raw7 = reader.get(7)? as u16;
+    let prefix = reverse_bits(raw7, 7);
+    if prefix <= 0x17 {
+        return Ok(256 + prefix);
+    }
+    let raw8 = raw7 | ((reader.get(1)? as u16) << 7);
+    let prefix = reverse_bits(raw8, 8);
+    if (0x30..=0xBF).contains(&prefix) {
+        return Ok(prefix - 0x30);
+    }
+    if (0xC0..=0xC7).contains(&prefix) {
+        return Ok(280 + prefix - 0xC0);
+    }
+    let raw9 = raw8 | ((reader.get(1)? as u16) << 8);
+    let prefix = reverse_bits(raw9, 9);
+    if (0x190..=0x1FF).contains(&prefix) {
+        return Ok(144 + prefix - 0x190);
+    }
+    Err(invalid(
+        "a fixed-Huffman code that the table does not define",
+    ))
 }
 
 /// The CRC-32 table (polynomial 0xEDB88320, the ZIP/Gzip one).
@@ -347,7 +863,10 @@ const MAX_CENTRAL: u64 = 64 * 1024 * 1024;
 struct Record {
     name: String,
     local: u64,
+    /// Compressed size (the bytes on disk).
     bytes: u64,
+    /// Uncompressed size.
+    uncompressed: u64,
     method: u16,
 }
 
@@ -462,13 +981,14 @@ fn records(file: &mut File) -> io::Result<Vec<Record>> {
                 Ok(field)
             }
         };
-        let _uncompressed = take(uncompressed)?;
+        let uncompressed = take(uncompressed)?;
         let bytes = take(compressed)?;
         let local = take(local)?;
         out.push(Record {
             name,
             local,
             bytes,
+            uncompressed,
             method,
         });
         at = end;
@@ -476,8 +996,8 @@ fn records(file: &mut File) -> io::Result<Vec<Record>> {
     Ok(out)
 }
 
-/// Read one stored entry from the archive at `path`, or `None` when it has no such entry (or the
-/// entry is compressed and this reader cannot decode it).
+/// Read one entry from the archive at `path`, or `None` when it has no such entry (or the
+/// entry is compressed with a method this reader cannot decode).
 ///
 /// # Errors
 ///
@@ -486,8 +1006,8 @@ pub fn read_entry(path: &Path, wanted: &str) -> io::Result<Option<Vec<u8>>> {
     read_entry_capped(path, wanted, MAX_ENTRY_READ)
 }
 
-/// Read any stored entry without the small `read_entry` cap, for a merge that must copy a whole
-/// world's files. The archive is one this port wrote, so its entries are all stored.
+/// Read any entry without the small `read_entry` cap, for a merge that must copy a whole
+/// world's files. The archive is one this port wrote, so its entries are stored or deflated.
 ///
 /// # Errors
 ///
@@ -496,14 +1016,14 @@ pub fn read_entry_all(path: &Path, wanted: &str) -> io::Result<Option<Vec<u8>>> 
     read_entry_capped(path, wanted, u64::MAX)
 }
 
-/// Read one stored entry, refusing one larger than `max`.
+/// Read one entry, refusing one whose uncompressed length is larger than `max`.
 fn read_entry_capped(path: &Path, wanted: &str, max: u64) -> io::Result<Option<Vec<u8>>> {
     let mut file = File::open(path)?;
     let index = records(&mut file)?;
     let Some(record) = index.iter().find(|record| record.name == wanted) else {
         return Ok(None);
     };
-    if record.method != METHOD_STORED || record.bytes > max {
+    if record.uncompressed > max {
         return Ok(None);
     }
     let mut header = [0u8; 30];
@@ -518,7 +1038,11 @@ fn read_entry_capped(path: &Path, wanted: &str, max: u64) -> io::Result<Option<V
     let mut bytes = vec![0u8; record.bytes as usize];
     file.seek(SeekFrom::Start(data))?;
     file.read_exact(&mut bytes)?;
-    Ok(Some(bytes))
+    match record.method {
+        METHOD_STORED => Ok(Some(bytes)),
+        METHOD_DEFLATED => Ok(Some(inflate(&bytes, record.uncompressed)?)),
+        _ => Ok(None),
+    }
 }
 
 /// The entry names of the archive at `path`, from its central directory.
@@ -639,7 +1163,11 @@ mod tests {
         let mut entries = Vec::with_capacity(count);
         for _ in 0..count {
             assert_eq!(u32_at(bytes, at), CENTRAL_HEADER, "a central entry");
-            assert_eq!(u16_at(bytes, at + 10), METHOD_STORED, "stored");
+            let method = u16_at(bytes, at + 10);
+            assert!(
+                method == METHOD_STORED || method == METHOD_DEFLATED,
+                "stored or deflated, not {method}"
+            );
             assert_ne!(u16_at(bytes, at + 8) & FLAG_UTF8, 0, "the name is UTF-8");
             let crc = u32_at(bytes, at + 16);
             let name_len = usize::from(u16_at(bytes, at + 28));
@@ -657,7 +1185,7 @@ mod tests {
             };
             let mut values = zip64_fields(central_extra).into_iter();
             let uncompressed = overflow(u32_at(bytes, at + 24), &mut values);
-            let _compressed = overflow(u32_at(bytes, at + 20), &mut values);
+            let compressed = overflow(u32_at(bytes, at + 20), &mut values);
             let local = overflow(u32_at(bytes, at + 42), &mut values) as usize;
             assert_eq!(u32_at(bytes, local), LOCAL_HEADER, "a local header: {name}");
             let local_name_len = usize::from(u16_at(bytes, local + 26));
@@ -666,7 +1194,7 @@ mod tests {
             let flags = u16_at(bytes, local + 6);
             if flags & 0x0008 != 0 {
                 // The CRC and sizes travel in the data descriptor after the entry.
-                let descriptor = start + uncompressed as usize;
+                let descriptor = start + compressed as usize;
                 assert_eq!(
                     u32_at(bytes, descriptor),
                     DATA_DESCRIPTOR,
@@ -684,7 +1212,16 @@ mod tests {
                     "the local header carries the same CRC: {name}"
                 );
             }
-            let data = bytes[start..start + uncompressed as usize].to_vec();
+            let raw = bytes[start..start + compressed as usize].to_vec();
+            let data = if method == METHOD_DEFLATED {
+                inflate(&raw, uncompressed).expect("our own deflate stream decodes")
+            } else {
+                assert_eq!(
+                    compressed, uncompressed,
+                    "a stored entry has one size: {name}"
+                );
+                raw
+            };
             entries.push(ReadEntry {
                 name,
                 crc,
@@ -722,6 +1259,156 @@ mod tests {
             writer.add_file(name, &path).expect("add_file");
         }
         writer.finish().expect("finish").into_inner()
+    }
+
+    /// Build an archive with the given compression effort, returning its bytes.
+    fn build_with(scratch: &Scratch, effort: Option<u32>, names: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        writer.set_compression(effort);
+        for (index, (name, bytes)) in names.iter().enumerate() {
+            let path = scratch.file(&format!("source-{index}"), bytes);
+            writer.add_file(name, &path).expect("add_file");
+        }
+        writer.finish().expect("finish").into_inner()
+    }
+
+    /// A deterministic, highly repetitive payload.
+    fn repetitive(len: usize) -> Vec<u8> {
+        (0..len).map(|index| (index % 7) as u8).collect()
+    }
+
+    /// A central entry's compression method, by name.
+    fn method_of(bytes: &[u8], wanted: &str) -> u16 {
+        let eocd = (0..=bytes.len() - 22)
+            .rev()
+            .find(|at| u32_at(bytes, *at) == END_OF_CENTRAL)
+            .expect("an end record");
+        let mut at = u32_at(bytes, eocd + 16) as usize;
+        for _ in 0..u16_at(bytes, eocd + 10) {
+            let name_len = usize::from(u16_at(bytes, at + 28));
+            let extra_len = usize::from(u16_at(bytes, at + 30));
+            let comment_len = usize::from(u16_at(bytes, at + 32));
+            let name = String::from_utf8(bytes[at + 46..at + 46 + name_len].to_vec())
+                .expect("a UTF-8 name");
+            if name == wanted {
+                return u16_at(bytes, at + 10);
+            }
+            at += 46 + name_len + extra_len + comment_len;
+        }
+        panic!("no entry {wanted}");
+    }
+
+    #[test]
+    fn a_deflated_entry_round_trips_through_the_reader() {
+        let scratch = Scratch::new("deflate-read");
+        let payload = repetitive(200_000); // crosses the 32 KiB window many times
+        let bytes = build_with(&scratch, Some(6), &[("World/region/r.0.0.mca", &payload)]);
+        let archive = scratch.0.join("deflated.zip");
+        std::fs::write(&archive, &bytes).expect("write archive");
+        assert_eq!(
+            read_entry_all(&archive, "World/region/r.0.0.mca")
+                .expect("read")
+                .expect("the entry is present"),
+            payload
+        );
+    }
+
+    #[test]
+    fn the_compression_level_reaches_the_written_archive() {
+        let scratch = Scratch::new("deflate-level");
+        let payload = repetitive(64 * 1024);
+        let deflated = build_with(&scratch, Some(6), &[("World/level.dat", &payload)]);
+        let stored = build_with(&scratch, None, &[("World/level.dat", &payload)]);
+        assert!(
+            deflated.len() < stored.len() / 4,
+            "deflate shrinks repetitive bytes: {} vs {}",
+            deflated.len(),
+            stored.len()
+        );
+        assert_eq!(method_of(&deflated, "World/level.dat"), METHOD_DEFLATED);
+        assert_eq!(method_of(&stored, "World/level.dat"), METHOD_STORED);
+    }
+
+    #[test]
+    fn incompressible_bytes_do_not_grow_the_entry() {
+        let scratch = Scratch::new("deflate-random");
+        let mut state = 0x1234_5678u32;
+        let payload: Vec<u8> = (0..70_000)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                (state & 0xFF) as u8
+            })
+            .collect();
+        let bytes = build_with(&scratch, Some(9), &[("World/random.bin", &payload)]);
+        assert!(
+            bytes.len() < payload.len() + 1024,
+            "a stored block bounds the overhead: {} for {}",
+            bytes.len(),
+            payload.len()
+        );
+        let archive = scratch.0.join("random.zip");
+        std::fs::write(&archive, &bytes).expect("write archive");
+        assert_eq!(
+            read_entry_all(&archive, "World/random.bin")
+                .expect("read")
+                .expect("the entry is present"),
+            payload
+        );
+    }
+
+    #[test]
+    fn an_empty_file_is_a_valid_deflated_entry() {
+        let scratch = Scratch::new("deflate-empty");
+        let bytes = build_with(&scratch, Some(6), &[("World/empty.dat", b"")]);
+        let archive = scratch.0.join("empty.zip");
+        std::fs::write(&archive, &bytes).expect("write archive");
+        assert_eq!(
+            read_entry_all(&archive, "World/empty.dat").expect("read"),
+            Some(Vec::new())
+        );
+    }
+
+    #[test]
+    fn python_reads_a_deflated_archive_and_checks_every_crc() {
+        let scratch = Scratch::new("deflate-python");
+        let bytes = build_with(
+            &scratch,
+            Some(6),
+            &[
+                ("World/level.dat", b"level data"),
+                ("World/region/r.0.0.mca", &repetitive(4096)),
+            ],
+        );
+        let archive = scratch.0.join("archive.zip");
+        std::fs::write(&archive, &bytes).expect("write archive");
+        if std::process::Command::new("python3")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            eprintln!("python3 is absent: the independent check did not run");
+            return;
+        }
+        let output = std::process::Command::new("python3")
+            .arg("-c")
+            .arg(
+                "import sys, zipfile\n\
+                 a = zipfile.ZipFile(sys.argv[1])\n\
+                 assert a.testzip() is None, 'a CRC failed'\n\
+                 assert all(i.compress_type == zipfile.ZIP_DEFLATED for i in a.infolist()), [i.compress_type for i in a.infolist()]\n\
+                 assert a.read('World/level.dat') == b'level data'\n\
+                 print('|'.join(a.namelist()))\n",
+            )
+            .arg(&archive)
+            .output()
+            .expect("run python3");
+        assert!(
+            output.status.success(),
+            "python3 refused the deflated archive: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     #[test]

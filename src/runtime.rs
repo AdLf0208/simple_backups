@@ -695,7 +695,7 @@ pub fn sha256_hex(data: &[u8]) -> String {
         padded.push(0);
     }
     padded.extend_from_slice(&bit_len.to_be_bytes());
-    for block in padded.chunks_exact(64) {
+    for block in padded.as_chunks::<64>().0 {
         let mut words = [0_u32; 64];
         for (index, word) in words[..16].iter_mut().enumerate() {
             let offset = index * 4;
@@ -1284,6 +1284,24 @@ fn unquote_json(value: &str) -> Option<String> {
     None
 }
 
+/// The LZ search depth used when the level is upstream's `-1` (zlib's default level is 6).
+pub const DEFAULT_COMPRESSION_EFFORT: u32 = 256;
+
+/// The LZ search depth for a configured `compression_level`, or `None` for stored entries.
+///
+/// Upstream hands the level to `ZipOutputStream.setLevel`: `0` is no compression, `-1` is
+/// zlib's default and `1..=9` trade speed for ratio. This port has no zlib, so the level is
+/// the hash-chain search depth of its own deflate: level 1 searches 8 candidates, each level
+/// doubles it (9 -> 2048), and `-1` is level 6's depth. A value outside the parser's range
+/// clamps the way the parser does.
+pub fn compression_effort(level: i32) -> Option<u32> {
+    match level {
+        0 => None,
+        -1 => Some(DEFAULT_COMPRESSION_EFFORT),
+        level => Some(1u32 << (level.clamp(1, 9) as u32 + 2)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1333,6 +1351,32 @@ mod tests {
         assert_eq!(config.keep, 10);
         assert_eq!(config.compression_level, 9);
         assert_eq!(warnings.len(), 3);
+    }
+
+    #[test]
+    fn the_compression_level_selects_the_search_effort() {
+        assert_eq!(
+            compression_effort(0),
+            None,
+            "level 0 is upstream's no compression: stored entries"
+        );
+        assert_eq!(
+            compression_effort(-1),
+            Some(DEFAULT_COMPRESSION_EFFORT),
+            "upstream's -1 is zlib's default level"
+        );
+        for level in 1..=9u32 {
+            assert_eq!(
+                compression_effort(level as i32),
+                Some(1u32 << (level + 2)),
+                "level {level} scales the LZ search"
+            );
+        }
+        assert_eq!(
+            compression_effort(42),
+            compression_effort(9),
+            "out of range clamps like the parser"
+        );
     }
 
     #[test]

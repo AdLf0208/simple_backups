@@ -1,116 +1,78 @@
-# Simple Backups for Horizon
+# Simple Backups — Horizon port
 
-A port of [Simple Backups](https://github.com/ChaoticTrials/SimpleBackups) 1.21-4.0.30 (Apache-2.0)
-for Horizon 26.3: scheduled, on-disk backups of the server's world, with retention.
+Schedules, writes and prunes on-disk ZIP backups of a server world, with retention, incremental chains and pause controls.
 
-This is one flat SDK package (`api = "0.2"`): `horizon-mod.toml` is its identity, `src/lib.rs` the
-one `impl mod_api::Hooks`, `src/runtime.rs` the pure backup policy with its tests, `src/support.rs`
-the game glue and `src/zip.rs` the archive writer. The launcher compiles it against the game build
-`horizon-mod.toml` pins; nothing in `.horizon/` is part of the package.
+## Overview
 
-## What it does
+Simple Backups is a server mod by ChaoticTrials that schedules on-disk backups of a Minecraft world and keeps a retention window.
 
-- **Schedule:** `interval_ticks > 0` counts server ticks; otherwise `interval_minutes` of wall clock
-  (0 disables the schedule). Due checks run at the end of a running server tick. In tick mode the
-  progress toward the next backup is persisted in `simplebackups-schedule.txt` beside the world
-  (written on every save and on a graceful close, with a staged rename) and restored when the world
-  opens, mirroring upstream's `lastSaved` in its `BackupData` SavedData — a restart resumes the
-  interval instead of restarting it. A missing or malformed file starts a fresh interval.
-  `/simplebackups status` reports `ticks=<progress>`.
-- **Save:** the open levels are asked for a save (`LevelRef::request_save`), whose save runs at the
-  start of the next tick; the copy starts when the save cycle reports back (`world_saved`).
-- **Backup:** a worker thread walks the world folder into `<world>/backups/<world>_<UTC>.zip.part`,
-  publishes it by renaming, and skips `session.lock`, `.part`/`.tmp`, symlinks and the backups
-  folder. Entries are `<world>/<relative path>`. After the world walk, the game's
-  `logs/latest.log` is appended as one flat `backup.log` entry when `capture_latest_log = true`
-  (upstream's `captureLatestLog`, default true). The path is derived from the game's own directory
-  (`host.instance_dir()`, with the launcher's `HORIZON_HOME` as a second candidate); a symlink, an
-  absolute path and anything resolving outside that root are refused.
-- **Retention:** after a successful publish, the oldest archives this port wrote are pruned until
-  `keep` remain (`keep` is at least 1). An archive counts as this port's when its own
-  `simplebackups.json` entry names this port and this world. An archive written before that marker
-  existed (0.2.0–0.2.2) has no identity until an operator runs `/simplebackups adopt <file>`: the
-  `<world>/…` + `<world>/level.dat` shape is exactly what a hand-made export looks like, so the
-  shape alone is never enough. An adoption records the archive's **name, size and SHA-256**; a
-  file replaced under the same name — even at the same size — no longer matches the adoption and
-  survives retention until it is adopted again. The digest is re-checked immediately before each
-  deletion, not just when retention plans its removals. A ZIP that merely matches the
-  `<world>_*.zip` name prefix is never deleted. Foreign files and `.part` files are untouched.
-- **Disk cap:** after the same publish, the backup folder is measured and this world's oldest
-  **identified** archives are deleted until it is at most `max_disk_size` (default `"25 GB"`, binary
-  units, upstream's `maxDiskSize`). `/simplebackups status` reports
-  `disk=<size> cap=<size> over=<bool> adopted=<n>`; foreign files count toward the folder size but
-  are never deleted. Same-second backups (`-1`, `-2`, … `-10`) are ordered by their numeric
-  generation, and a new backup is always allocated **above the highest suffix present**, so a pruned
-  suffix is never reused. The archive a publish just wrote is never one of either pass's removal
-  candidates.
-- **A save that overlaps a copy:** the finished copy is thrown away and redone (`retry_on_save`,
-  up to two retries) instead of publishing a possibly half-replaced region file. When retries are
-  off, it is published and `/simplebackups status` reports `stale=true`; **both retention passes are
-  then skipped**, so the previous confirmed restore point is never deleted in favour of a copy a
-  save may have caught half-written (the folder may stay over the cap until the next good backup).
-- **Incremental chains** (opt-in): with `backup_type = "incremental"` the first backup is the
-  chain's full base and each later one is a child carrying **only the files modified since the
-  previous backup**; `"differential"` compares against the last full instead. This is upstream's
-  `BackupChain` / `BackupChainManager` / `ExperimentalConfig` model: a base, `child-0001.zip`…
-  children, and a compact metadata manifest naming the base, the kind, the changed entries and the
-  chain length. Here those facts travel in each archive's own `simplebackups.json`, so the flat
-  archives and their retention are unchanged. `/simplebackups status` reports `chain=<n>`. A
-  `full_backup_timer` (minutes, default 525960 ≈ 1 year, upstream's `fullBackupTimer`) forces a new
-  full base; `backup_type = "full"` (the default) never builds a chain.
-- **Merge** (level 2): `/simplebackups merge` folds the current chain into one standalone
-  `merged_backup-<UTC>.zip`, newest version of each entry wins — upstream's `mergeBackups`.
-- **Commands** (level 2): `/simplebackups backup [quiet]`, `/simplebackups status`,
-  `/simplebackups list`, `/simplebackups adopt <file>`, `/simplebackups merge`, and the pause pair
-  `/simplebackups pause` / `/simplebackups unpause` (also accepted as
-  `/simplebackups backup pause|unpause`, upstream's spelling). A manual backup ignores both
-  `enabled` and `paused`. `adopt` records a marker-less archive (by name, size and SHA-256, in
-  `simplebackups-adopted.txt` in the backup folder) as this world's, which is the only way it
-  becomes deletable; a replacement under the same name and size needs a fresh `adopt`.
-- **Pause:** `pause` suppresses only the schedule, exactly like upstream's `shouldRunBackup`
-  checking `BackupData.isPaused()`; a manual `backup` still runs. The flag is persisted in
-  `simplebackups-paused.txt` beside the world and reloaded when the world opens, mirroring
-  upstream's `paused` field in its `BackupData` SavedData. `/simplebackups status` reports
-  `paused=<bool>`. The client-side red HUD banner the jar sends over its `Pause` packet is not
-  ported (a `client`/UI half, outside this server-only logic port).
-- **Empty-server policy:** by default (`noPlayerBackups = false`, upstream's default) the schedule
-  runs only while the server player list is non-empty, so an empty dedicated server makes no
-  scheduled backups. Opting in with `noPlayerBackups = true` allows at most `noPlayerBackupCount`
-  backups (default 1; 0 disables) during one empty period; the count is incremented when a backup
-  **starts** while empty and resets when a player joins, and it is persisted in
-  `simplebackups-no-player.txt` beside the world (upstream's `backupsSinceLastPlayerJoined` in its
-  `BackupData` SavedData). A manual backup is unaffected. The empty period can use a **different
-  interval** with `no_player_backup_timer` (minutes, upstream's `noPlayerBackupTimer`, default 0):
-  a nonzero value replaces `interval_minutes` while nobody is online; 0 reuses the main interval,
-  and a player online always uses the main interval (upstream's `getTimer(arePlayersOnline)`).
-  `/simplebackups status` reports `players=<n> empty_backups=<n> timers=<configured>`.
-- **Config** `config/simplebackups.toml`: `enabled`, `interval_minutes`, `interval_ticks`, `keep`,
-  `max_disk_size`, `compression_level`, `save_before_backup`, `retry_on_save`, `broadcast`,
-  `backups_dir`, `ignored_paths`, `ignored_files`, `backup_type`, `full_backup_timer`,
-  `no_player_backups`, `no_player_backup_count`, `no_player_backup_timer`, `capture_latest_log`. A
-  missing file is written with the defaults.
+This repository is a clean-room Horizon port shipped as one flat `.hmod` package (mod API `0.2`). The backup policy, ZIP writer and deflate support live in the Rust source; no upstream assets or data are carried.
 
-## Notes on this port
+## Original mod
 
-- Entries are **stored** (no compression): an SDK mod may not add a registry crate, so the archive
-  is written by `src/zip.rs` with `std` alone. Backups are therefore the size of the world rather
-  than deflated; `compression_level` is still parsed and reported.
-- Backups live in `<world>/backups` and are named in UTC (upstream used the working directory and
-  local time).
-- The port is published as **Apache-2.0**, the same as upstream; see `LICENSE-NOTICE.md` and
-  `notes.md` for the licence provenance, the gaps and the verification ladder.
+| | |
+|---|---|
+| Upstream mod | Simple Backups 1.21-4.0.30 (NeoForge 1.21.1) |
+| Original authors | ChaoticTrials |
+| Port author | AdLf0208 |
+| Upstream repository | https://github.com/ChaoticTrials/SimpleBackups |
+| Project page | [Modrinth](https://modrinth.com/mod/simple-backups) |
+| Port kind | Clean-room Rust rewrite; no upstream assets or data are carried in this package. |
 
-## Building and checking
+## Features
 
-The package is packed by the launcher's tooling; it is not compiled here:
+- **Scheduling** — tick or wall-clock intervals with persisted progress; pause/unpause suppresses only the schedule while a manual backup still runs; an empty-server policy can use its own interval and backup count.
+- **Save then backup** — requests a level save, then a worker thread walks the world folder into a `.zip.part`, publishes it as `.zip`, skips `session.lock`, temp files, symlinks and the backups folder, and appends `logs/latest.log` as a flat `backup.log` entry when enabled.
+- **Retention** — prunes only archives this port marked itself, or marker-less archives an operator adopted by name, size and SHA-256; `keep` and `max_disk_size` are enforced.
+- **Incremental and differential chains** — opt-in chains carry only changed files after a full base, with a manifest naming the base and entries; `/simplebackups merge` folds a chain into one standalone archive.
+- **Commands and config** — `/simplebackups backup|status|list|adopt|merge|pause|unpause` at permission level 2, plus `config/simplebackups.toml` with defaults written on first run.
+- **Std-only archive writer** — a dependency-free ZIP writer and deflate implementation ships in `src/zip.rs` because SDK mods cannot add registry crates.
 
-```sh
-cargo test --offline                                   # the pure rules and the archive writer
-cargo clippy --all-targets -- -D warnings
-rm -f Cargo.lock && cargo horizon-mod build            # target/horizon-mod/simplebackups.hmod
-cargo horizon-mod check simplebackups.hmod
-cargo horizon-mod fits simplebackups.hmod --build nightly
-```
+### Not yet ported
 
-The native compile of the mod itself is the launcher's:
-`horizon-launcher native-build . --instance <instance> --trust-native-code`.
+- Client-side HUD pause banner (a client/UI half outside this server-only logic port), regex ignores (R9 forbids the regex crate), sync-copy mode and disk-space reservation (`blocked(no-disk-space-api)` / harness gap) — see `notes.md`.
+
+## Install
+
+1. Install the [Horizon launcher](https://github.com/horizon-rust/horizon/releases).
+2. Download `simplebackups.hmod` from the latest release (or build it below).
+3. Add the package to the instance's mods; the launcher checks the manifest pin.
+
+## Compatibility
+
+- Horizon `0a875da91dbb0fdcb7ba8c42c11341aa229af51a` + horizon-mixins `e59da9094f0c2fdda6c627fe9eff22dec6a906f0`, Minecraft Java 26.3
+- Mod API `0.2`; package kind `native-mod`; side `both`
+- Package file `simplebackups.hmod`; pins are owned by `horizon-mod.toml`.
+
+## Build, test and verification
+
+Validation history is recorded per version in `VALIDATION.md`, `notes.md` and (where present) `RECEIPT.md`; the campaign runs slice acceptance in hosted GitHub Actions and the recorded logs remain the source of truth.
+
+For maintainers inspecting a checkout: `cargo test` runs the pure rules and archive writer; `cargo clippy --all-targets -- -D warnings`, `cargo fmt --check`, then `cargo horizon-mod build`, `cargo horizon-mod check` and `cargo horizon-mod fits --build <pin>`.
+
+Verification record:
+- The ladder, package digest and in-game assertions (including fail-capable counterfactuals where recorded) for each version are in `VALIDATION.md`, `notes.md` and `RECEIPT.md` when present.
+
+## Licensing
+
+**Code licence:** Apache-2.0 — see [`LICENSE`](LICENSE).
+
+**Assets:** No upstream assets or data are carried; the package is the clean-room Rust source and its archive writer.
+
+**Attribution / source:** Simple Backups by ChaoticTrials, Apache-2.0. This port’s own source is Apache-2.0, with copyright 2026 the Horizon porting campaign; upstream provenance is in `LICENSE-NOTICE.md`.
+
+**Files:** `LICENSE`, `LICENSE-NOTICE.md`.
+
+## Links and media
+
+- Upstream repository: https://github.com/ChaoticTrials/SimpleBackups
+- Official Modrinth page: https://modrinth.com/mod/simple-backups
+
+**Media policy:** No upstream screenshots or ARR images are copied into this repository; link the official gallery instead or use generated visuals with a recorded licence basis.
+
+## Project guide
+
+- `notes.md` — behaviour, gaps, coverage table and verification record.
+- `VALIDATION.md` — ladder and in-game evidence per version.
+- `RECEIPT.md` — package digest and exact verification record.
+- `REPIN-AUDIT.md` — pin re-cut record.
